@@ -1,0 +1,20 @@
+{
+  "name": "rounds-interview-practice",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@huggingface/transformers": "^3.8.1",
+    "better-sqlite3": "^11.10.0",
+    "express": "^4.22.3",
+    "zod": "^4.6.7"
+  },
+  "description": "Medical school interview practice with AI feedback",
+  "engines": {
+    "node": ">=18"
+  }
+}
