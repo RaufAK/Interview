@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rounds — Med School Interview Practice</title>
+  <meta name="theme-color" content="#4a6b3a" />
+  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%234a6b3a'/><path d='M5 17h6l3-7 4 13 3-6h6' fill='none' stroke='%23f1cf7e' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+</head>
+<body>
+  <header class="topbar">
+    <a href="#/" class="brand">
+      <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#4a6b3a"/><path d="M5 17h6l3-7 4 13 3-6h6" fill="none" stroke="#f1cf7e" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Rounds</span>
+    </a>
+    <div class="topbar-right">
+      <nav aria-label="Main">
+        <a href="#/" data-nav="home">Home</a>
+        <a href="#/schools" data-nav="schools">Schools</a>
+        <a href="#/questions" data-nav="questions">Questions</a>
+        <a href="#/interview" data-nav="interview">Interview</a>
+        <a href="#/history" data-nav="history">Progress</a>
+      </nav>
+      <a href="#/schools" id="schoolChip" class="school-chip unset" title="Choose the school you're preparing for"><span>Choose your school</span></a>
+    </div>
+  </header>
+  <main id="app"></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="js/questions.js"></script>
+  <script src="js/schools.js"></script>
+  <script src="js/schoolQuestions.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
