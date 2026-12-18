@@ -45,7 +45,7 @@ window.QUESTIONS = [
       P("A link to your own experiences or goals", ["my experience", "aligns", "i've", "because i"]),
       P("What you'd contribute to the school", ["contribute", "bring", "involved", "join"]),
     ],
-    followUps: ["Which other schools are you considering, and why?"] },
+    followUps: ["Which other schools are you considering, and why?", "What would you contribute to our school community outside the classroom?"] },
   { id: "m3", category: "motivation", type: "traditional",
     text: "Tell me about yourself.",
     points: [
@@ -54,7 +54,7 @@ window.QUESTIONS = [
       P("Connection to medicine", ["medicine", "patient", "physician", "doctor"]),
       P("Something human: interests outside medicine", ["outside", "hobby", "enjoy", "free time", "love to"]),
     ],
-    followUps: ["What's something that isn't on your application that you'd like us to know?"] },
+    followUps: ["What's something that isn't on your application that you'd like us to know?", "How would a close friend describe you, and would they be right?"] },
   { id: "m4", category: "motivation", type: "traditional",
     text: "What has your clinical experience taught you about the realities of practicing medicine?",
     points: [
@@ -63,7 +63,7 @@ window.QUESTIONS = [
       P("Why you still want to do it", ["still", "despite", "worth", "reaffirm"]),
       P("What you learned about the physician's role on a team", ["team", "nurse", "collaborat"]),
     ],
-    followUps: ["What surprised you most?"] },
+    followUps: ["What surprised you most?", "Tell me about a patient interaction that changed how you think about medicine."] },
   { id: "m5", category: "motivation", type: "traditional",
     text: "Where do you see yourself in 10–15 years?",
     points: [
@@ -72,7 +72,7 @@ window.QUESTIONS = [
       P("Community or population you want to serve", ["community", "underserved", "serve", "population"]),
       P("Values that will stay constant regardless of path", ["regardless", "value", "always", "whatever"]),
     ],
-    followUps: ["What would make you change that plan?"] },
+    followUps: ["What would make you change that plan?", "How will you make sure you keep growing once you're in practice?"] },
   { id: "m6", category: "motivation", type: "traditional",
     text: "What will you contribute to your medical school class?",
     points: [
@@ -92,7 +92,7 @@ window.QUESTIONS = [
       P("What you did in response", ["i decided", "so i", "i took", "i reached out", "i changed"]),
       P("Specific lesson and how you've applied it since", ["learned", "since then", "now i", "applied"]),
     ],
-    followUps: ["How would you handle that same situation today?"] },
+    followUps: ["How would you handle that same situation today?", "How did that failure change the way you approach new challenges?"] },
   { id: "p2", category: "personal", type: "traditional",
     text: "What is your greatest weakness?",
     points: [
@@ -101,7 +101,7 @@ window.QUESTIONS = [
       P("Concrete steps you're taking to improve", ["working on", "strategy", "i've started", "improve", "now i"]),
       P("Evidence of progress", ["progress", "better", "improved", "result"]),
     ],
-    followUps: ["How might that weakness affect you in medical school?"] },
+    followUps: ["How might that weakness affect you in medical school?", "What specific steps have you taken in the last year to work on it?"] },
   { id: "p3", category: "personal", type: "traditional",
     text: "Describe a time you faced a significant challenge and how you handled it.",
     points: [
@@ -119,7 +119,7 @@ window.QUESTIONS = [
       P("Awareness of burnout as a systemic problem", ["burnout", "system", "culture", "workload"]),
       P("Willingness to seek help", ["help", "counsel", "therap", "mentor", "reach out"]),
     ],
-    followUps: ["What would you do if you noticed a classmate struggling?"] },
+    followUps: ["What would you do if you noticed a classmate struggling?", "Tell me about a time your usual coping strategies weren't enough. What did you do?"] },
   { id: "p5", category: "personal", type: "traditional",
     text: "Tell me about a time you received critical feedback.",
     points: [
@@ -159,7 +159,7 @@ window.QUESTIONS = [
       P("Compassionate conversation with the wife", ["wife", "family", "empath", "support", "understand her"]),
       P("Document and involve ethics/legal if needed", ["document", "ethics", "legal", "advance directive", "senior"]),
     ],
-    followUps: ["How would your answer change if the patient were a child?"] },
+    followUps: ["How would your answer change if the patient were a child?", "How would you support the wife while respecting the patient's decision?"] },
   { id: "e3", category: "ethics", type: "mmi",
     text: "You are a medical student on rotation. You notice a resident smells of alcohol before a shift. What would you do?",
     points: [
@@ -169,7 +169,7 @@ window.QUESTIONS = [
       P("Escalate appropriately if safety is at risk", ["escalate", "attending", "supervisor", "report", "chief"]),
       P("Compassion: substance use as a health issue, physician wellness resources", ["wellness", "support", "help", "illness", "resource"]),
     ],
-    followUps: ["What if the resident asks you to keep it between the two of you?"] },
+    followUps: ["What if the resident asks you to keep it between the two of you?", "Who would you go to first, and what would you say to them?"] },
   { id: "e4", category: "ethics", type: "mmi",
     text: "There is one ICU bed left. Two patients need it: a 30-year-old with a drug overdose and a 75-year-old with severe pneumonia. How should the decision be made?",
     points: [
@@ -179,7 +179,7 @@ window.QUESTIONS = [
       P("Explore alternatives (transfer, step-down unit)", ["transfer", "step-down", "another hospital", "alternative"]),
       P("Transparency and communication with families", ["communicat", "family", "transparen", "explain"]),
     ],
-    followUps: ["Should age ever be a factor?"] },
+    followUps: ["Should age ever be a factor?", "Who should make this decision, and how would you explain it to the family that doesn't get the bed?"] },
   { id: "e5", category: "ethics", type: "mmi",
     text: "A patient with a new HIV diagnosis refuses to tell his partner. Discuss the physician's obligations.",
     points: [
@@ -208,7 +208,7 @@ window.QUESTIONS = [
       P("Offer symptomatic relief and a safety-net plan", ["symptom", "rest", "fluids", "come back", "if it gets worse", "safety net"]),
       P("Maintain the relationship without compromising standards", ["relationship", "trust", "respect", "standard"]),
     ],
-    followUps: ["What if he were a close family friend?"] },
+    followUps: ["What if he were a close family friend?", "How would you explain antibiotic resistance to him in plain language?"] },
 
   // ---------- Teamwork & Communication ----------
   { id: "t1", category: "teamwork", type: "mmi",
@@ -249,7 +249,7 @@ window.QUESTIONS = [
       P("Respond to emotions with empathy and silence", ["empath", "emotion", "silence", "pause", "feel"]),
       P("Summarise and agree on next steps", ["next step", "plan", "follow up", "summar"]),
     ],
-    followUps: ["What would you do if the family asked you not to tell the patient?"] },
+    followUps: ["What would you do if the family asked you not to tell the patient?", "How would you respond if the patient became angry or started crying?"] },
   { id: "t5", category: "teamwork", type: "traditional",
     text: "Describe a time you led a team. What was your leadership style?",
     points: [
@@ -258,7 +258,7 @@ window.QUESTIONS = [
       P("Handling a setback or disagreement", ["conflict", "disagree", "setback", "challenge"]),
       P("Results and reflection on your style", ["result", "outcome", "style", "learned"]),
     ],
-    followUps: ["Tell me about a time you were a follower rather than a leader."] },
+    followUps: ["Tell me about a time you were a follower rather than a leader.", "How did you handle a team member who wasn't pulling their weight?"] },
   { id: "t6", category: "teamwork", type: "mmi",
     text: "A patient speaks limited English and her teenage son offers to interpret. What would you do?",
     points: [
@@ -279,7 +279,7 @@ window.QUESTIONS = [
       P("Propose realistic solutions and their trade-offs", ["solution", "could", "trade-off", "policy", "reform"]),
       P("A physician's role in addressing it", ["physician", "doctor", "advoca", "my role"]),
     ],
-    followUps: ["What role should physicians play in policy?"] },
+    followUps: ["What role should physicians play in policy?", "What would you change first if you could change one thing, and why?"] },
   { id: "h2", category: "policy", type: "mmi",
     text: "Should healthcare be considered a right or a privilege? Discuss.",
     points: [
@@ -340,7 +340,7 @@ window.QUESTIONS = [
       P("Accountability and the clinician's role", ["accountab", "responsib", "liabil", "oversight", "human"]),
       P("Patient trust and transparency", ["trust", "transparen", "consent", "tell patients"]),
     ],
-    followUps: ["Would you tell a patient that AI helped write their care plan?"] },
+    followUps: ["Would you tell a patient that AI helped write their care plan?", "Who should be responsible if an AI tool contributes to a medical error?"] },
   { id: "c2", category: "current", type: "mmi",
     text: "Vaccine hesitancy is rising in some communities. A parent refuses to vaccinate their child. How would you approach the conversation?",
     points: [
@@ -350,7 +350,7 @@ window.QUESTIONS = [
       P("Respect autonomy while explaining risks to child and community", ["autonomy", "risk", "community", "herd", "others"]),
       P("Keep the door open; don't dismiss the family", ["door open", "come back", "revisit", "follow up", "not dismiss"]),
     ],
-    followUps: ["Should doctors be allowed to dismiss unvaccinated families from their practice?"] },
+    followUps: ["Should doctors be allowed to dismiss unvaccinated families from their practice?", "What would you do if the parent asked you to space out the vaccines over a longer schedule?"] },
   { id: "c3", category: "current", type: "traditional",
     text: "What do you think about the growing use of telemedicine?",
     points: [

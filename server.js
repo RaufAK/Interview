@@ -1,37 +1,56 @@
 /*
  * Rounds: back-end server
  * ========================
- * A small Express web server that does three jobs:
+ * A small Express web server that does four jobs:
  *   1. Serves the front end (index.html, css/, js/) to the browser.
  *   2. Stores practice sessions, recordings and AI feedback in a SQLite
  *      database file (data/rounds.db) so you can look back later.
  *   3. Talks to Claude to write feedback, decide on follow-up questions
- *      during an interview, and write new school-specific questions.
+ *      during an interview, and write new school-specific questions. When
+ *      you're offline, feedback is queued and written once you reconnect.
+ *   4. Builds PDF reports of mock interview results.
+ *   5. Turns text into natural-sounding speech for the interviewer's voice.
  *
  * Start it with `npm start`, then open http://localhost:8000.
  *
- * Settings (environment variables, all optional):
+ * Settings (environment variables or lines in a .env file, all optional):
+ *   ANTHROPIC_API_KEY  Claude API key (not needed after `ant auth login`)
  *   PORT             port to listen on (default 8000)
  *   FEEDBACK_MODEL   Claude model id (default claude-opus-5-5)
  *   FEEDBACK_EFFORT  how hard Claude thinks for feedback: low | medium | high
  *   WHISPER_MODEL    speech-to-text model (default Xenova/whisper-base.en)
+ *   ROUNDS_DATA_DIR  where the database and recordings live (default ./data)
  */
 import express from "express";
 import Database from "better-sqlite3";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import PDFDocument from "pdfkit";
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 
 // ---------- Configuration ----------
 // `here` is this file's folder. Everything private lives in ./data, which is
 // created on first run and ignored by git.
 const here = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(here, "data");
+// ROUNDS_DATA_DIR can point somewhere else (e.g. a throwaway folder for testing).
+const DATA_DIR = process.env.ROUNDS_DATA_DIR ? path.resolve(process.env.ROUNDS_DATA_DIR) : path.join(here, "data");
 const REC_DIR = path.join(DATA_DIR, "recordings");
 fs.mkdirSync(REC_DIR, { recursive: true });
+
+// Optional .env file: KEY=value lines (e.g. ANTHROPIC_API_KEY=...), so
+// settings don't have to be typed in every terminal. It's ignored by git.
+// Variables already set in the terminal take priority.
+try {
+  for (const line of fs.readFileSync(path.join(here, ".env"), "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, "$2");
+  }
+} catch { /* no .env file: that's fine */ }
 
 const PORT = Number(process.env.PORT) || 8000;
 const MODEL = process.env.FEEDBACK_MODEL || "claude-opus-5-5";
@@ -49,6 +68,7 @@ const WHISPER_MODEL = process.env.WHISPER_MODEL || "Xenova/whisper-base.en";
 //   feedback          every AI feedback version for a session (newest = current)
 //   school_questions  questions Claude wrote for a particular school
 //   interview_assessments  overall "likely to pass?" verdicts for whole mock interviews
+//   ai_queue          feedback/assessments waiting for an internet connection
 const db = new Database(path.join(DATA_DIR, "rounds.db"));
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
@@ -98,6 +118,14 @@ db.exec(`
     data       TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS interview_assessments_mock ON interview_assessments(mock_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS ai_queue (
+    kind       TEXT NOT NULL,          -- 'feedback' (ref = session id) or 'assessment' (ref = interview id)
+    ref        TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    attempts   INTEGER DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (kind, ref)
+  );
 `);
 // A tiny "migration": databases created by an older version won't have these
 // columns, so add them if they're missing.
@@ -112,6 +140,7 @@ const rowToSession = (r) => r && ({
   prepTime: r.prep_time, answerTime: r.answer_time, duration: r.duration, prepNotes: r.prep_notes,
   transcript: r.transcript, scores: JSON.parse(r.scores || "{}"), reflection: r.reflection,
   recType: r.rec_type, mockId: r.mock_id, schoolId: r.school_id ?? null, exchanges: JSON.parse(r.exchanges || "[]"), aiScore: r.ai_score ?? null, aiPass: r.ai_pass ?? null,
+  feedbackQueued: !!r.queued,
 });
 const rowToFeedback = (r) => ({
   id: r.id, createdAt: r.created_at, model: r.model, transcript: r.transcript_snapshot,
@@ -138,7 +167,8 @@ const saveSession = (s) => upsertSession.run({
 // Sub-queries that attach the newest AI score and pass likelihood to each
 // session row. json_extract reads a field out of the feedback's JSON text.
 const latestScoreSql = `(SELECT overall_score FROM feedback f WHERE f.session_id = s.id ORDER BY created_at DESC LIMIT 1) AS ai_score,
-  (SELECT json_extract(data, '$.pass_likelihood') FROM feedback f WHERE f.session_id = s.id ORDER BY created_at DESC LIMIT 1) AS ai_pass`;
+  (SELECT json_extract(data, '$.pass_likelihood') FROM feedback f WHERE f.session_id = s.id ORDER BY created_at DESC LIMIT 1) AS ai_pass,
+  EXISTS(SELECT 1 FROM ai_queue q WHERE q.kind = 'feedback' AND q.ref = s.id) AS queued`;
 const getSession = (id) => rowToSession(db.prepare(`SELECT s.*, ${latestScoreSql} FROM sessions s WHERE id = ?`).get(id));
 const listFeedback = (id) => db.prepare("SELECT * FROM feedback WHERE session_id = ? ORDER BY created_at DESC").all(id).map(rowToFeedback);
 // Where a session's recording is stored. The id is stripped to letters and
@@ -353,6 +383,70 @@ Ask your follow-up question.` }],
   return { reaction: followUp ? (out.reaction || "").trim() || null : null, followUp };
 }
 
+// ---------- Text-to-speech (the interviewer's natural voice) ----------
+// The browser's built-in voices can sound robotic, so the interviewer can
+// instead speak with Kokoro, a small open-source neural voice model that runs
+// here on your computer (no account, works offline). The model (~90 MB)
+// downloads into data/models the first time; the voices come with the package.
+//
+// kokoro-js is loaded through its CommonJS build: its ES-module build needs
+// Node 20 to find its bundled voice files, and this app supports Node 18.
+const require = createRequire(import.meta.url);
+const TTS_MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
+// The voices offered in the app, best first (from Kokoro's own quality grades).
+const TTS_VOICES = [
+  { id: "af_heart", name: "Heart", desc: "warm, American, female" },
+  { id: "am_michael", name: "Michael", desc: "calm, American, male" },
+  { id: "af_bella", name: "Bella", desc: "bright, American, female" },
+  { id: "am_fenrir", name: "Fenrir", desc: "deep, American, male" },
+  { id: "af_nicole", name: "Nicole", desc: "soft, American, female" },
+  { id: "am_puck", name: "Puck", desc: "lively, American, male" },
+  { id: "bf_emma", name: "Emma", desc: "British, female" },
+  { id: "bm_george", name: "George", desc: "British, male" },
+];
+let ttsPromise = null, ttsReady = false;
+function getTts() {
+  ttsPromise = ttsPromise || (async () => {
+    const { env } = require("@huggingface/transformers"); // the CommonJS copy kokoro-js uses
+    env.cacheDir = path.join(DATA_DIR, "models");
+    const { KokoroTTS } = require("kokoro-js");
+    const tts = await KokoroTTS.from_pretrained(TTS_MODEL, { dtype: "q8", device: "cpu" });
+    ttsReady = true;
+    return tts;
+  })().catch((err) => { ttsPromise = null; throw Object.assign(err, { tts: true }); });
+  return ttsPromise;
+}
+
+// Kokoro gives 24 kHz float samples; browsers play 16-bit WAV files.
+function wavFromSamples(samples, rate) {
+  const buf = Buffer.alloc(44 + samples.length * 2);
+  buf.write("RIFF", 0); buf.writeUInt32LE(36 + samples.length * 2, 4); buf.write("WAVE", 8);
+  buf.write("fmt ", 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write("data", 36); buf.writeUInt32LE(samples.length * 2, 40);
+  for (let i = 0; i < samples.length; i++) buf.writeInt16LE(Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), 44 + i * 2);
+  return buf;
+}
+
+// One line at a time (the model uses all CPU cores), and recently spoken
+// lines are kept so repeated ones (greetings, reactions) play instantly.
+let ttsQueue = Promise.resolve();
+const ttsCache = new Map();
+function synthesize(text, voice, speed) {
+  const key = `${voice}|${speed}|${text}`;
+  if (ttsCache.has(key)) return ttsCache.get(key);
+  const job = ttsQueue.then(async () => {
+    const tts = await getTts();
+    const audio = await tts.generate(text, { voice, speed });
+    return wavFromSamples(audio.audio, audio.sampling_rate);
+  });
+  ttsQueue = job.catch(() => {});
+  ttsCache.set(key, job);
+  job.catch(() => ttsCache.delete(key));
+  if (ttsCache.size > 200) ttsCache.delete(ttsCache.keys().next().value); // forget the oldest
+  return job;
+}
+
 // ---------- Speech-to-text (transcribing recordings) ----------
 // Claude reads text, not audio, so recordings are first turned into a
 // transcript by Whisper, an open-source speech-recognition model. It runs here
@@ -550,6 +644,7 @@ Write 5 new practice questions for this school.` }],
 // limit, network...), so we can give a helpful message for each.
 function describeApiError(err) {
   if (err instanceof AiError) return { status: err.status, message: err.message };
+  if (err?.tts) return { status: 503, message: "Couldn't load the natural voice. The first use downloads it (about 90 MB), so check your internet connection. The computer's built-in voice is used meanwhile." };
   if (err?.asr) return { status: 503, message: "Couldn't load the speech-to-text model. The first transcription downloads it (about 80 MB), so check your internet connection and try again." };
   if (err instanceof Anthropic.AuthenticationError) return { status: 401, message: "Claude API credentials are missing or invalid. Run `ant auth login` or set ANTHROPIC_API_KEY, then restart the server." };
   if (err instanceof Anthropic.PermissionDeniedError) return { status: 403, message: "Your Claude API account doesn't have access to this model." };
@@ -559,6 +654,101 @@ function describeApiError(err) {
   if (err instanceof Anthropic.APIConnectionError) return { status: 503, message: "Couldn't reach the Claude API. Check your internet connection." };
   if (err instanceof Anthropic.AnthropicError) return { status: 401, message: "Claude API credentials not found. Run `ant auth login` or set ANTHROPIC_API_KEY, then restart the server." };
   return { status: 500, message: "Something went wrong talking to Claude. Please try again." };
+}
+
+// ---------- Offline queue ----------
+// Without internet, Claude can't be reached. Instead of failing, feedback and
+// interview assessments are put in the ai_queue table, and a background loop
+// writes them as soon as the connection is back (it checks every 30 seconds).
+const OFFLINE_MESSAGE = "You're offline, so this is queued. It will be written automatically once you're back online.";
+const NET_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+
+// A quick connectivity check: can we look up the Claude API's address?
+async function isOnline() {
+  try {
+    await Promise.race([dns.lookup("api.anthropic.com"), new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 2500))]);
+    return true;
+  } catch { return false; }
+}
+// Did this error happen because there's no connection (rather than, say, bad credentials)?
+async function isOfflineError(err) {
+  if (err instanceof AiError || err?.asr || err?.tts) return false;
+  if (err instanceof Anthropic.APIError && err.status) return false; // the API answered, so we're online
+  for (let e = err; e; e = e.cause) if (NET_CODES.has(e.code)) return true;
+  if (err instanceof Anthropic.APIConnectionError) return true;
+  return !(await isOnline());
+}
+
+const queueAi = (kind, ref) => db.prepare("INSERT OR IGNORE INTO ai_queue (kind, ref, created_at) VALUES (?, ?, ?)").run(kind, ref, Date.now());
+const unqueueAi = (kind, ref) => db.prepare("DELETE FROM ai_queue WHERE kind = ? AND ref = ?").run(kind, ref);
+const isQueued = (kind, ref) => !!db.prepare("SELECT 1 FROM ai_queue WHERE kind = ? AND ref = ?").get(kind, ref);
+const countWords = (text) => (text || "").trim().split(/\s+/).filter(Boolean).length;
+
+// Ask Claude for feedback on a session and save it (also clears it from the queue).
+async function createFeedback(s) {
+  const { data, model } = await generateFeedback(s);
+  const info = db.prepare("INSERT INTO feedback (session_id, created_at, model, transcript_snapshot, overall_score, data) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(s.id, Date.now(), model, s.transcript, data.overall_score, JSON.stringify(data));
+  unqueueAi("feedback", s.id);
+  return rowToFeedback(db.prepare("SELECT * FROM feedback WHERE id = ?").get(info.lastInsertRowid));
+}
+
+// Ask Claude to assess a whole interview and save it. If the results page asks
+// twice at once (e.g. it was opened in two tabs), both share one request.
+const assessing = new Map();
+function createAssessment(mockId) {
+  if (assessing.has(mockId)) return assessing.get(mockId);
+  const job = (async () => {
+    const sessions = db.prepare(`SELECT s.*, ${latestScoreSql} FROM sessions s WHERE mock_id = ? ORDER BY date ASC`).all(mockId).map(rowToSession);
+    if (!sessions.length) throw new AiError(404, "No answers found for this interview.");
+    if (sessions.reduce((n, s) => n + countWords(s.transcript), 0) < 30) throw new AiError(400, "There isn't enough transcript to assess this interview (at least 30 words across your answers).");
+    const { data, model } = await generateAssessment(sessions, SCHOOLS[sessions[0].schoolId]);
+    const info = db.prepare("INSERT INTO interview_assessments (mock_id, created_at, model, data) VALUES (?, ?, ?, ?)")
+      .run(mockId, Date.now(), model, JSON.stringify(data));
+    unqueueAi("assessment", mockId);
+    return assessmentRow(db.prepare("SELECT * FROM interview_assessments WHERE id = ?").get(info.lastInsertRowid));
+  })().finally(() => assessing.delete(mockId));
+  assessing.set(mockId, job);
+  return job;
+}
+
+// Work through the queue: feedback first (oldest first, up to 3 at a time,
+// since each takes 20-60 seconds), then assessments. Stops early if the
+// connection drops again. Errors that won't fix themselves (like a transcript
+// that's too short) remove the item; others are retried next time.
+let draining = false;
+async function drainQueue() {
+  if (draining) return;
+  draining = true;
+  // Returns "stop" when there's no point trying the rest right now.
+  async function runItem(it) {
+    try {
+      if (it.kind === "feedback") {
+        const s = getSession(it.ref);
+        if (!s || countWords(s.transcript) < 15) { unqueueAi(it.kind, it.ref); return "ok"; }
+        await createFeedback(s);
+      } else await createAssessment(it.ref);
+      console.log(`Wrote queued ${it.kind} (${it.ref}).`);
+      return "ok";
+    } catch (err) {
+      if (await isOfflineError(err)) return "stop";
+      const { status, message } = describeApiError(err);
+      console.warn(`Queued ${it.kind} (${it.ref}) failed: ${message}`);
+      if ([400, 403, 404, 422].includes(status) || it.attempts >= 10) unqueueAi(it.kind, it.ref);
+      else db.prepare("UPDATE ai_queue SET attempts = attempts + 1, last_error = ? WHERE kind = ? AND ref = ?").run(message, it.kind, it.ref);
+      return status === 401 ? "stop" : "error"; // 401 = no credentials: the rest would fail too
+    }
+  }
+  try {
+    const items = db.prepare("SELECT * FROM ai_queue ORDER BY created_at").all();
+    if (!items.length || !(await isOnline())) return;
+    const feedback = items.filter((it) => it.kind === "feedback");
+    for (let i = 0; i < feedback.length; i += 3) {
+      const outcomes = await Promise.all(feedback.slice(i, i + 3).map(runItem));
+      if (outcomes.includes("stop")) return;
+    }
+    for (const it of items.filter((it) => it.kind === "assessment")) if ((await runItem(it)) === "stop") return;
+  } finally { draining = false; }
 }
 
 // ---------- Routes ----------
@@ -573,10 +763,15 @@ function describeApiError(err) {
 //   POST   /api/import                    import old browser-only history
 //   PUT    /api/sessions/:id/recording    upload a recording (raw bytes)
 //   GET    /api/sessions/:id/recording    stream a recording back
-//   POST   /api/sessions/:id/feedback     ask Claude for feedback
+//   POST   /api/sessions/:id/feedback     ask Claude for feedback (queued if offline)
+//   GET    /api/queue                     what's waiting for an internet connection
+//   GET    /api/tts/voices                natural interviewer voices (and whether they're ready)
+//   POST   /api/tts                       speak a line: { text, voice, speed } -> WAV audio
 //   POST   /api/followup                  interviewer's reaction + optional follow-up
 //   GET    /api/interviews/:id/assessment latest pass-likelihood assessment
-//   POST   /api/interviews/:id/assessment ask Claude to assess a whole interview
+//   POST   /api/interviews/:id/assessment ask Claude to assess a whole interview (queued if offline)
+//   GET    /api/interviews/:id/report.pdf PDF of one interview's results
+//   GET    /api/interviews/report.pdf     PDF of every mock interview
 //   GET    /api/schools/:id/questions     AI-written questions for a school
 //   POST   /api/schools/:id/questions     ask Claude to write 5 more
 //   GET    /api/questions/:qid            look up any question by id
@@ -603,12 +798,13 @@ app.put("/api/sessions/:id", (req, res) => {
 
 app.delete("/api/sessions/:id", (req, res) => {
   db.prepare("DELETE FROM sessions WHERE id = ?").run(req.params.id);
+  unqueueAi("feedback", req.params.id);
   fs.rmSync(recPath(req.params.id), { force: true });
   res.json({ ok: true });
 });
 
 app.delete("/api/sessions", (_req, res) => {
-  db.exec("DELETE FROM feedback; DELETE FROM sessions; DELETE FROM interview_assessments;");
+  db.exec("DELETE FROM feedback; DELETE FROM sessions; DELETE FROM interview_assessments; DELETE FROM ai_queue;");
   for (const f of fs.readdirSync(REC_DIR)) fs.rmSync(path.join(REC_DIR, f), { force: true });
   res.json({ ok: true });
 });
@@ -644,18 +840,45 @@ app.get("/api/sessions/:id/recording", (req, res) => {
 app.post("/api/sessions/:id/feedback", async (req, res) => {
   const s = getSession(req.params.id);
   if (!s) return res.status(404).json({ error: "Not found" });
-  const words = (s.transcript || "").trim().split(/\s+/).filter(Boolean).length;
-  if (words < 15) return res.status(400).json({ error: "The transcript is too short for useful feedback (at least 15 words needed). Type or paste what you said, then try again." });
+  if (countWords(s.transcript) < 15) return res.status(400).json({ error: "The transcript is too short for useful feedback (at least 15 words needed). Type or paste what you said, then try again." });
+  // Offline: queue it straight away rather than waiting for the request to time out.
+  const queue = () => { queueAi("feedback", s.id); res.status(503).json({ error: OFFLINE_MESSAGE, queued: true }); };
+  if (!(await isOnline())) return queue();
   try {
-    const { data, model } = await generateFeedback(s);
-    const info = db.prepare("INSERT INTO feedback (session_id, created_at, model, transcript_snapshot, overall_score, data) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(s.id, Date.now(), model, s.transcript, data.overall_score, JSON.stringify(data));
-    res.json(rowToFeedback(db.prepare("SELECT * FROM feedback WHERE id = ?").get(info.lastInsertRowid)));
+    res.json(await createFeedback(s));
   } catch (err) {
+    if (await isOfflineError(err)) return queue();
     const { status, message } = describeApiError(err);
     console.error("Feedback error:", err?.message || err);
     res.status(status).json({ error: message });
   }
+});
+
+// The interviewer's natural voices. `ready` is false while the model loads.
+app.get("/api/tts/voices", (_req, res) => {
+  if (!ttsReady) getTts().catch(() => {}); // start loading if it isn't already
+  res.json({ ready: ttsReady, voices: TTS_VOICES });
+});
+app.post("/api/tts", async (req, res) => {
+  const text = String(req.body?.text || "").replace(/\s+/g, " ").trim();
+  const voice = TTS_VOICES.some((v) => v.id === req.body?.voice) ? req.body.voice : TTS_VOICES[0].id;
+  const speed = Math.min(1.3, Math.max(0.7, Number(req.body?.speed) || 1));
+  if (!text) return res.status(400).json({ error: "text is required" });
+  if (text.length > 600) return res.status(400).json({ error: "Send at most 600 characters at a time." });
+  try {
+    const wav = await synthesize(text, voice, speed);
+    res.set({ "Content-Type": "audio/wav", "Cache-Control": "no-store" }).send(wav);
+  } catch (err) {
+    const { status, message } = describeApiError(err);
+    console.error("Text-to-speech error:", err?.message || err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// What's waiting for a connection, so the app can show it and tell you when it's done.
+app.get("/api/queue", async (_req, res) => {
+  const items = db.prepare("SELECT kind, ref, created_at AS createdAt, attempts, last_error AS lastError FROM ai_queue ORDER BY created_at").all();
+  res.json({ online: await isOnline(), items });
 });
 
 // Called during an interview after each answer. Returns { reaction, followUp }.
@@ -666,6 +889,8 @@ app.post("/api/followup", async (req, res) => {
   if (!question || !Array.isArray(exchanges) || !exchanges.length) return res.status(400).json({ error: "question and exchanges are required" });
   if (remainingSeconds != null && remainingSeconds < 45) return res.json({ followUp: null, reaction: null });
   const q = findQuestion(qid);
+  // Offline: answer at once so the interviewer can use a prepared follow-up without a long pause.
+  if (!(await isOnline())) return res.status(503).json({ error: "You're offline, so the interviewer is using prepared follow-ups.", offline: true });
   try {
     const followUp = await generateFollowUp({ // -> { reaction, followUp }
       question, type, exchanges: exchanges.slice(0, 4).map((x) => ({ kind: x.kind, question: String(x.question || ""), answer: String(x.answer || "").slice(0, 8000) })),
@@ -737,23 +962,192 @@ app.post("/api/sessions/:id/transcribe", express.raw({ type: () => true, limit: 
 const assessmentRow = (r) => r && ({ id: r.id, createdAt: r.created_at, model: r.model, ...JSON.parse(r.data) });
 app.get("/api/interviews/:id/assessment", (req, res) => {
   const r = db.prepare("SELECT * FROM interview_assessments WHERE mock_id = ? ORDER BY created_at DESC LIMIT 1").get(req.params.id);
-  return r ? res.json(assessmentRow(r)) : res.status(404).json({ error: "No assessment yet" });
+  if (r) return res.json(assessmentRow(r));
+  // No assessment yet: say whether it (or any of the interview's feedback) is waiting for a connection.
+  const waiting = db.prepare("SELECT COUNT(*) AS n FROM ai_queue q JOIN sessions s ON q.kind = 'feedback' AND q.ref = s.id WHERE s.mock_id = ?").get(req.params.id).n;
+  res.status(404).json({ error: "No assessment yet", queued: isQueued("assessment", req.params.id), feedbackQueued: waiting });
 });
 app.post("/api/interviews/:id/assessment", async (req, res) => {
-  const sessions = db.prepare("SELECT * FROM sessions WHERE mock_id = ? ORDER BY date ASC").all(req.params.id).map(rowToSession);
-  if (!sessions.length) return res.status(404).json({ error: "No answers found for this interview." });
-  const words = sessions.reduce((n, s) => n + (s.transcript || "").trim().split(/\s+/).filter(Boolean).length, 0);
-  if (words < 30) return res.status(400).json({ error: "There isn't enough transcript to assess this interview (at least 30 words across your answers)." });
+  const id = req.params.id;
+  const queue = () => { queueAi("assessment", id); res.status(503).json({ error: OFFLINE_MESSAGE, queued: true }); };
   try {
-    const { data, model } = await generateAssessment(sessions, SCHOOLS[sessions[0].schoolId]);
-    const info = db.prepare("INSERT INTO interview_assessments (mock_id, created_at, model, data) VALUES (?, ?, ?, ?)")
-      .run(req.params.id, Date.now(), model, JSON.stringify(data));
-    res.json(assessmentRow(db.prepare("SELECT * FROM interview_assessments WHERE id = ?").get(info.lastInsertRowid)));
+    if (!(await isOnline())) {
+      // Still check there's something to assess before queueing it.
+      if (!db.prepare("SELECT 1 FROM sessions WHERE mock_id = ?").get(id)) throw new AiError(404, "No answers found for this interview.");
+      return queue();
+    }
+    res.json(await createAssessment(id));
   } catch (err) {
+    if (await isOfflineError(err)) return queue();
     const { status, message } = describeApiError(err);
     console.error("Assessment error:", err?.message || err);
     res.status(status).json({ error: message });
   }
+});
+
+// ---------- PDF reports ----------
+// A PDF of mock interview results: the overall assessment, a summary table,
+// then every question with its follow-ups, your transcript and the AI
+// feedback. Built here with pdfkit, so it works offline too.
+const PDF_COLORS = { ink: "#2f2a24", muted: "#7a6e60", green: "#4a6b3a", clay: "#a35f38", line: "#e3d9c8", soft: "#f4efe6" };
+// The PDF's built-in fonts only cover basic Western characters, so swap or
+// drop anything else (arrows, emoji...) instead of printing garbage.
+const pdfText = (t) => String(t ?? "").replace(/[→⇒]/g, "->").replace(/[≥]/g, ">=").replace(/[≤]/g, "<=")
+  .replace(/[^\x09\x0A\x0D\x20-\x7E -ÿ–—‘’“”•…]/g, "");
+const pdfDate = (ms) => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+const mmss = (sec) => `${Math.floor((sec || 0) / 60)}:${String(Math.round(sec || 0) % 60).padStart(2, "0")}`;
+
+// Everything the report needs about one interview.
+function interviewData(mockId) {
+  const sessions = db.prepare(`SELECT s.*, ${latestScoreSql} FROM sessions s WHERE mock_id = ? ORDER BY date ASC`).all(mockId).map(rowToSession);
+  if (!sessions.length) return null;
+  const a = db.prepare("SELECT * FROM interview_assessments WHERE mock_id = ? ORDER BY created_at DESC LIMIT 1").get(mockId);
+  return {
+    mockId, sessions, school: SCHOOLS[sessions[0].schoolId] || null, assessment: assessmentRow(a),
+    feedback: Object.fromEntries(sessions.map((s) => [s.id, listFeedback(s.id)[0] || null])),
+  };
+}
+
+function writeInterview(doc, iv) {
+  const C = PDF_COLORS;
+  const W = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+  const X = doc.page.margins.left;
+  const keepRoom = (h) => { if (doc.y + h > doc.page.height - doc.page.margins.bottom) doc.addPage(); };
+  // Headings start a new page if there's no room for a few lines after them.
+  const heading = (t, size = 13, color = C.green) => { keepRoom(70); doc.moveDown(0.6).font("Helvetica-Bold").fontSize(size).fillColor(color).text(pdfText(t), X, doc.y, { width: W }); doc.moveDown(0.25); };
+  const para = (t, opts = {}) => doc.font(opts.font || "Helvetica").fontSize(opts.size || 10).fillColor(opts.color || C.ink).text(pdfText(t), X + (opts.indent || 0), doc.y, { width: W - (opts.indent || 0), lineGap: 2 });
+  // Bullet points; extra lines inside one item (e.g. "- sub-point") are indented under it.
+  const bullets = (items, indent = 0) => (items || []).forEach((t) => {
+    String(t).split(/\n+/).forEach((line, i) => para(i ? line.trim() : `•  ${line}`, { indent: indent + (i ? 20 : 6) }));
+    doc.moveDown(0.15);
+  });
+  const rule = () => { doc.moveDown(0.4); doc.moveTo(X, doc.y).lineTo(X + W, doc.y).lineWidth(0.7).strokeColor(C.line).stroke(); doc.moveDown(0.4); };
+
+  const { sessions, school, assessment: a } = iv;
+  const scored = sessions.filter((s) => s.aiScore != null);
+  const passes = sessions.map((s) => s.aiPass).filter((p) => p != null);
+  doc.font("Helvetica").fontSize(9).fillColor(C.clay).text("MOCK INTERVIEW RESULTS", X, doc.y, { characterSpacing: 1 });
+  doc.font("Helvetica-Bold").fontSize(22).fillColor(C.ink).text(pdfText(school ? `${school.short} interview` : "Mock interview"), { width: W });
+  para(`${pdfDate(sessions[0].date)} · ${sessions.length} question${sessions.length === 1 ? "" : "s"}` +
+    (scored.length ? ` · average AI score ${(scored.reduce((n, s) => n + s.aiScore, 0) / scored.length).toFixed(1)} / 5` : ""), { color: C.muted });
+
+  // Overall assessment (or the average of per-answer estimates if there isn't one).
+  heading("Overall assessment");
+  if (a) {
+    // Big percentage with a label beside it, then the summary underneath.
+    const y = doc.y, pct = `${a.pass_likelihood}%`;
+    doc.font("Helvetica-Bold").fontSize(26).fillColor(a.pass_likelihood >= 65 ? C.green : a.pass_likelihood >= 40 ? C.clay : "#9b3b2f");
+    const pctWidth = doc.widthOfString(pct);
+    doc.text(pct, X, y, { lineBreak: false });
+    doc.font("Helvetica").fontSize(10).fillColor(C.muted).text("estimated chance of a passing rating", X + pctWidth + 8, y + 12, { lineBreak: false });
+    doc.x = X; doc.y = y + 36; para(a.summary);
+    if (a.strengths?.length) { heading("In your favour", 11, C.ink); bullets(a.strengths); }
+    if (a.concerns?.length) { heading("Concerns", 11, C.ink); bullets(a.concerns); }
+    if (a.priorities?.length) { heading("Practise next", 11, C.ink); bullets(a.priorities); }
+    para(`Written by ${a.model || "Claude"} on ${pdfDate(a.createdAt)}. This is an estimate for practice, not a prediction of any school's decision.`, { size: 8, color: C.muted });
+  } else if (passes.length) {
+    para(`No overall assessment yet. Average of the per-answer estimates: ${Math.round(passes.reduce((n, p) => n + p, 0) / passes.length)}% chance of a passing rating.`);
+  } else para("No overall assessment yet.", { color: C.muted });
+
+  // Summary table: #, question, time, score, pass.
+  heading("Your answers");
+  const cols = [{ w: 22, t: "#" }, { w: W - 22 - 50 - 50 - 50, t: "Question" }, { w: 50, t: "Time" }, { w: 50, t: "Score" }, { w: 50, t: "Pass" }];
+  const row = (cells, bold) => {
+    doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(9);
+    const h = Math.max(...cells.map((c, i) => doc.heightOfString(pdfText(c), { width: cols[i].w - 6 }))) + 6;
+    keepRoom(h);
+    let x = X; const y = doc.y;
+    cells.forEach((c, i) => { doc.fillColor(bold ? C.muted : C.ink).text(pdfText(c), x, y + 3, { width: cols[i].w - 6 }); x += cols[i].w; });
+    doc.y = y + h; doc.moveTo(X, doc.y).lineTo(X + W, doc.y).lineWidth(0.5).strokeColor(C.line).stroke();
+  };
+  row(cols.map((c) => c.t), true);
+  sessions.forEach((s, i) => row([String(i + 1), s.question, mmss(s.duration), s.aiScore != null ? `${s.aiScore}/5` : "-", s.aiPass != null ? `${s.aiPass}%` : "-"]));
+  doc.x = X;
+
+  // Each question in full.
+  sessions.forEach((s, i) => {
+    doc.addPage();
+    const f = iv.feedback[s.id];
+    const perQ = a?.per_question?.find((p) => p.number === i + 1);
+    doc.font("Helvetica").fontSize(9).fillColor(C.clay).text(`QUESTION ${i + 1} OF ${sessions.length}  ·  ${mmss(s.duration)}${s.type === "mmi" ? "  ·  MMI" : ""}`, X, doc.y, { characterSpacing: 0.5 });
+    doc.moveDown(0.2); doc.font("Helvetica-Bold").fontSize(13).fillColor(C.ink).text(pdfText(s.question), X, doc.y, { width: W, lineGap: 2 });
+    if (f || perQ) {
+      doc.moveDown(0.3);
+      para([f ? `AI score ${f.overall_score}/5` : null, f?.pass_likelihood != null ? `${f.pass_likelihood}% likely to pass` : null].filter(Boolean).join("  ·  "), { font: "Helvetica-Bold", color: C.green });
+      if (perQ?.comment) para(perQ.comment, { color: C.muted, size: 9 });
+    }
+    // The conversation: main question, then each follow-up, with your answers.
+    heading("Conversation", 11, C.ink);
+    const ex = s.exchanges?.length ? s.exchanges : [{ kind: "main", question: s.question, answer: s.transcript }];
+    ex.forEach((x, j) => {
+      keepRoom(50);
+      if (j > 0) para(`Follow-up ${j}: ${x.question}`, { font: "Helvetica-Bold", size: 10 });
+      para(x.answer ? x.answer : "(no transcript)", { indent: j > 0 ? 10 : 0, color: x.answer ? C.ink : C.muted });
+      if (x.reaction) para(`Interviewer: "${x.reaction}"`, { font: "Helvetica-Oblique", size: 9, color: C.muted });
+      doc.moveDown(0.35);
+    });
+    if (f) {
+      rule();
+      heading("Feedback", 11, C.ink); para(f.summary);
+      if (f.strengths?.length) { heading("What went well", 10, C.green); bullets(f.strengths); }
+      if (f.improvements?.length) { heading("Try next time", 10, C.clay); bullets(f.improvements.map((m) => `${m.issue.replace(/[.:;\s]+$/, "")}. Instead: ${m.suggestion}`)); }
+      if (f.rubric) { heading("Rubric", 10, C.ink); bullets(Object.entries(f.rubric).map(([k, d]) => `${k[0].toUpperCase() + k.slice(1)} ${d.score}/5: ${d.comment}`)); }
+      if (f.missed_points?.length) { heading("Points you could add", 10, C.ink); bullets(f.missed_points); }
+      if (f.stronger_answer_outline?.length) { heading("A stronger answer might", 10, C.ink); bullets(f.stronger_answer_outline); }
+    } else {
+      doc.moveDown(0.4);
+      para(s.feedbackQueued ? "Feedback is queued and will be written once you're back online." : "No AI feedback for this answer yet.", { color: C.muted, size: 9 });
+    }
+  });
+}
+
+// Page numbers at the bottom of every page (written after everything else).
+function addPageNumbers(doc) {
+  const range = doc.bufferedPageRange();
+  for (let i = 0; i < range.count; i++) {
+    doc.switchToPage(range.start + i);
+    const bottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0; // allow writing inside the bottom margin
+    doc.font("Helvetica").fontSize(8).fillColor(PDF_COLORS.muted)
+      .text(`Rounds interview practice  ·  page ${i + 1} of ${range.count}`, doc.page.margins.left, doc.page.height - 36, { width: doc.page.width - doc.page.margins.left - doc.page.margins.right, align: "center" });
+    doc.page.margins.bottom = bottom;
+  }
+}
+
+function sendPdf(res, filename, write) {
+  const doc = new PDFDocument({ size: "LETTER", margin: 54, bufferPages: true, info: { Title: filename.replace(/\.pdf$/, ""), Creator: "Rounds" } });
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `attachment; filename="${filename}"` });
+  doc.pipe(res);
+  write(doc);
+  addPageNumbers(doc);
+  doc.end();
+}
+const fileSlug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+app.get("/api/interviews/report.pdf", (_req, res) => {
+  const ids = db.prepare("SELECT mock_id FROM sessions WHERE mock_id IS NOT NULL GROUP BY mock_id ORDER BY MIN(date) DESC").all().map((r) => r.mock_id);
+  if (!ids.length) return res.status(404).json({ error: "No mock interviews yet." });
+  const all = ids.map(interviewData).filter(Boolean);
+  sendPdf(res, `rounds-all-interviews-${new Date().toISOString().slice(0, 10)}.pdf`, (doc) => {
+    // A contents page listing every interview, then each one in full.
+    doc.font("Helvetica-Bold").fontSize(22).fillColor(PDF_COLORS.ink).text("Mock interview results");
+    doc.font("Helvetica").fontSize(10).fillColor(PDF_COLORS.muted).text(`${all.length} interview${all.length === 1 ? "" : "s"} · exported ${pdfDate(Date.now())}`);
+    doc.moveDown();
+    all.forEach((iv, i) => {
+      const p = iv.assessment?.pass_likelihood;
+      doc.font("Helvetica").fontSize(11).fillColor(PDF_COLORS.ink)
+        .text(pdfText(`${i + 1}.  ${iv.school ? iv.school.short + " interview" : "General interview"}  ·  ${pdfDate(iv.sessions[0].date)}  ·  ${iv.sessions.length} questions${p != null ? `  ·  ${p}% likely to pass` : ""}`));
+      doc.moveDown(0.3);
+    });
+    all.forEach((iv) => { doc.addPage(); writeInterview(doc, iv); });
+  });
+});
+
+app.get("/api/interviews/:id/report.pdf", (req, res) => {
+  const iv = interviewData(req.params.id);
+  if (!iv) return res.status(404).json({ error: "No answers found for this interview." });
+  const name = iv.school ? fileSlug(iv.school.short) : "mock";
+  sendPdf(res, `rounds-${name}-interview-${new Date(iv.sessions[0].date).toISOString().slice(0, 10)}.pdf`, (doc) => writeInterview(doc, iv));
 });
 
 app.get("/api/schools/:id/questions", (req, res) => {
@@ -821,7 +1215,16 @@ const server = app.listen(PORT, () => {
   // Load the speech-to-text model in the background so the first transcription is quick.
   getTranscriber()
     .then(() => console.log(`Speech-to-text ready (${WHISPER_MODEL})`))
-    .catch((err) => console.warn(`Speech-to-text not ready yet (${err.message}). It will retry when a recording is transcribed.`));
+    .catch((err) => console.warn(`Speech-to-text not ready yet (${err.message}). It will retry when a recording is transcribed.`))
+    // Then load the natural voice (after Whisper, so the two downloads don't compete).
+    .finally(() => getTts()
+      .then(() => console.log("Natural interviewer voice ready (Kokoro)"))
+      .catch((err) => console.warn(`Natural voice not ready yet (${err.message}). The browser's voice is used until it loads.`)));
+  // Write any feedback that was queued while offline, now and every 30 seconds.
+  const waiting = db.prepare("SELECT COUNT(*) AS n FROM ai_queue").get().n;
+  if (waiting) console.log(`${waiting} AI request${waiting === 1 ? "" : "s"} queued from when you were offline; they'll be written once you're online.`);
+  drainQueue();
+  setInterval(drainQueue, 30_000);
 });
 // The most common start-up problem: another program (often an older copy of
 // this server still running in another terminal) is already using the port.
