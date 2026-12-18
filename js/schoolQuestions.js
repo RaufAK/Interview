@@ -37,7 +37,7 @@
         "Show you understand the community in {city} and {state}|community,{city},{state},patients",
         "Link to your own experiences and goals|my experience,i have,because i,when i",
         "Say what you will contribute|contribute,bring,give back,involved"),
-      followUps: ["If you were accepted to {school} and a higher-ranked school, how would you decide?"] },
+      followUps: ["If you were accepted to {school} and a higher-ranked school, how would you decide?", "What would you contribute to the {school} community outside the classroom?"] },
     { id: "mission", type: "traditional", focus: "general",
       text: "{school}'s mission emphasizes {focusList}. Tell us about an experience that shows you share these priorities.",
       points: pts(
@@ -54,7 +54,7 @@
         "Learn from the community rather than assuming|listen,learn from,community member,partner",
         "A concrete plan: electives, clinics, language, research|elective,clinic,volunteer,spanish,language,research,rotation",
         "Humility about what you don't yet know|humble,humility,don't know,still learning"),
-      followUps: ["Which of these challenges would you most want to work on, and why?"] },
+      followUps: ["Which of these challenges would you most want to work on, and why?", "How would you earn the trust of a community in {state} you didn't grow up in?"] },
     { id: "stateproject", type: "mmi", focus: "state",
       text: "Many communities in {state} face {issue0}. As a medical student at {school}, you're asked to design a student-led initiative to address it. Walk us through your plan.",
       points: pts(
@@ -63,7 +63,7 @@
         "Address root causes, not only symptoms|root cause,social determinant,access,upstream,prevent",
         "Be realistic about student time and sustainability|sustain,realistic,long-term,funding,hand off",
         "Measure whether it worked|measure,outcome,evaluat,track,metric"),
-      followUps: ["What would you do if the community didn't want your program?"] },
+      followUps: ["What would you do if the community didn't want your program?", "How would you keep the initiative going after your class graduates?"] },
     { id: "statepolicy", type: "mmi", focus: "state",
       text: "A state legislator in {state} asks what the state should do about {issue1}. What would you tell them?",
       points: pts(
@@ -96,7 +96,7 @@
         "Experience shadowing a DO or seeing OMT|shadow,d.o.,do physician,omt,omm,manipulat",
         "How it fits your view of patient care|patient,prevent,wellness,mind,spirit",
         "Avoid putting MDs down; show informed choice|both,md,respect,choose"),
-      followUps: ["What would you say to someone who thinks DOs are 'second choice' doctors?"] },
+      followUps: ["What would you say to someone who thinks DOs are 'second choice' doctors?", "How would you use osteopathic principles with a patient who has chronic pain?"] },
     { id: "omt", type: "mmi", focus: "osteo",
       text: "A patient asks you whether a DO is a 'real doctor' and what osteopathic manipulative treatment actually does. How would you respond?",
       points: pts(

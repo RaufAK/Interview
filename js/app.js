@@ -14,10 +14,14 @@
  *   Analysis       pace / filler-word / talking-point feedback (no AI)
  *   Router         reads location.hash and calls the matching render function
  *   Views          one render function per page (home, schools, bank, ...)
- *   Station        the interview itself: ask -> think -> answer -> follow-up
+ *   Station        the interview itself: ask -> think -> answer -> follow-up,
+ *                  including the interviewer's voice (natural or built-in)
  *   Review         the page shown after an answer, including AI feedback
- *   Interview      multi-question mock interviews that can be paused/resumed
+ *   Processing     saving, transcribing and getting feedback after each answer
+ *   Interview      multi-question mock interviews that can be paused/resumed,
+ *                  and their results page (with PDF downloads)
  *   History        the progress page
+ *   Offline queue  telling you when feedback queued while offline is ready
  *
  * Data comes from the scripts loaded before this one in index.html:
  *   questions.js (window.QUESTIONS), schools.js (window.SCHOOLS ...),
@@ -70,7 +74,9 @@
   //   speak       the interviewer reads questions aloud
   //   smallTalk   friendly greetings, and a short reaction before each follow-up
 //   (Follow-up questions are always on: up to MAX_FOLLOW_UPS per question.)
-//   voiceName / voiceVolume / voiceRate   the interviewer's voice ("" = automatic)
+//   voiceName / voiceVolume / voiceRate   the interviewer's voice ("" = automatic:
+//                                         the natural voice when it's ready;
+//                                         "kokoro:<id>" = a natural voice; else a browser voice)
   //   activeSchool / mySchools   the school you're preparing for + recent picks
   const DEFAULT_SETTINGS = {
     recMode: "audio", transcript: true,
@@ -119,7 +125,7 @@
         throw Object.assign(new ApiError("Can't reach the Rounds server. Start it with `npm start` and reload."), { status: 0 });
       }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw Object.assign(new ApiError(data.error || (res.status === 404 && url.startsWith("/api") && !data.error ? "The Rounds server isn't running. Start it with `npm start`." : `Request failed (${res.status})`)), { status: res.status });
+      if (!res.ok) throw Object.assign(new ApiError(data.error || (res.status === 404 && url.startsWith("/api") && !data.error ? "The Rounds server isn't running. Start it with `npm start`." : `Request failed (${res.status})`)), { status: res.status, data });
       return data;
     },
     list: () => api.req("GET", "/api/sessions"),
@@ -822,7 +828,7 @@
       <label class="row small" style="gap:.45rem"><input type="checkbox" data-cfg="timers" ${cfg.timers ? "checked" : ""} /> Show timers</label>
       <label class="row small" style="gap:.45rem"><input type="checkbox" data-cfg="speak" ${cfg.speak ? "checked" : ""} ${canSpeak ? "" : "disabled"} /> Interviewer reads questions aloud${canSpeak ? "" : " (not supported)"}</label>
       ${canSpeak ? `<div class="voice-settings">
-        <label class="field">Interviewer voice<select data-cfg="voiceName" data-voice-list><option value="">Automatic (best available)</option></select></label>
+        <label class="field">Interviewer voice<select data-cfg="voiceName" data-voice-list><option value="">Automatic (natural voice)</option></select></label>
         <div class="voice-row">
           <label class="field">Volume <span class="small muted" data-vol-label>${Math.round((cfg.voiceVolume ?? 0.9) * 100)}%</span><input type="range" min="0.2" max="1" step="0.05" value="${cfg.voiceVolume ?? 0.9}" data-cfg="voiceVolume" /></label>
           <label class="field">Speed<select data-cfg="voiceRate">${[[0.85, "Slower"], [0.95, "Relaxed"], [1, "Normal"], [1.1, "Brisk"]].map(([v, l]) => `<option value="${v}" ${+cfg.voiceRate === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
@@ -837,8 +843,12 @@
   function bindSettingsControls(root, cfg, persist = true) {
     // Fill the voice list once the browser has loaded its voices.
     const voiceSel = root.querySelector("[data-voice-list]");
-    if (voiceSel) loadVoices().then((all) => {
-      voiceSel.insertAdjacentHTML("beforeend", englishVoices(all).map((v) => `<option value="${esc(v.name)}" ${v.name === cfg.voiceName ? "selected" : ""}>${esc(v.name)} (${esc(v.lang)})${v.localService ? "" : " · online"}</option>`).join(""));
+    // Natural voices first, then the browser's own voices.
+    if (voiceSel) Promise.all([natural.voices.length ? natural : checkNaturalVoices(), loadVoices()]).then(([nat, all]) => {
+      const opt = (value, label) => `<option value="${esc(value)}" ${value === cfg.voiceName ? "selected" : ""}>${esc(label)}</option>`;
+      voiceSel.insertAdjacentHTML("beforeend",
+        (nat.voices.length ? `<optgroup label="Natural voices${nat.ready ? "" : " (loading…)"}">${nat.voices.map((v) => opt(NATURAL + v.id, `${v.name}: ${v.desc}`)).join("")}</optgroup>` : "")
+        + `<optgroup label="Computer voices (more robotic)">${englishVoices(all).map((v) => opt(v.name, `${v.name} (${v.lang})${v.localService ? "" : " · online"}`)).join("")}</optgroup>`);
     });
     root.querySelector("[data-test-voice]")?.addEventListener("click", () =>
       speakText("Hello, and thanks for coming in today. Let's begin with your first question.", { ...cfg, speak: true }));
@@ -887,9 +897,14 @@
 
     if (!iv) bindSettingsControls(app.querySelector(".practice-side"), cfg);
     else document.getElementById("stopInterview").onclick = () => iv.onStop();
+    // Get the interviewer's first lines ready while you read this page, so
+    // speaking starts right away when you click.
+    const leadIn = leadInFor(ctx);
+    if (cfg.smallTalk) prefetchSpeech(leadIn, cfg);
+    prefetchSpeech(q.text, cfg);
     document.getElementById("begin").onclick = async () => {
       app.querySelectorAll(".practice-side [data-cfg], .practice-side [data-test-voice]").forEach((el) => (el.disabled = true));
-      const result = await runStation(q, cfg, ctx, school);
+      const result = await runStation(q, cfg, { ...ctx, leadIn }, school);
       if (!result) return; // stopped or navigated away
       if (iv) iv.onComplete(result.session, result.blob);
       else renderProcessing(result.session, result.blob, {
@@ -928,15 +943,23 @@
     "Thanks. I have a follow-up for you.",
     "Interesting. Let me ask you something related.",
   ];
+  const leadInFor = (ctx) => pick(!ctx.interview ? LEAD_INS.single : ctx.interview.index === 0 ? LEAD_INS.first : LEAD_INS.next);
   // Show a line in the speech bubble and say it (or pause briefly so it can be read).
   async function interviewerSays(bubble, text, cfg) {
     bubble(esc(text));
-    if (cfg.speak && canSpeak) await speakText(text, cfg);
+    if (cfg.speak) await speakText(text, cfg);
     else await new Promise((r) => setTimeout(r, Math.min(3500, 900 + text.length * 25)));
   }
 
-  // ---- Interviewer voice (browser speech synthesis) ----
-  // Things that made the voice choppy or uneven, and how this code avoids them:
+  // ---- Interviewer voice ----
+  // Two kinds of voice:
+  //  * Natural voices (default): the server generates speech with Kokoro, a
+  //    neural voice model running on this computer, and the browser plays it.
+  //    It sounds far more human than the built-in voices and works offline.
+  //  * The browser's built-in voices (speech synthesis): used when you pick one,
+  //    or automatically while the natural voice is loading or if it fails.
+  //
+  // Notes on the built-in voices, which could sound choppy or uneven:
   //  * Voices load late, so the first line could use a different voice (and
   //    loudness) than later ones. We wait for the voice list, choose ONE voice and
   //    reuse it for every line.
@@ -972,7 +995,7 @@
   }
   async function chooseVoice(cfg) {
     const list = englishVoices(await loadVoices());
-    return list.find((v) => v.name === cfg.voiceName) || list[0] || null;
+    return list.find((v) => v.name === cfg.voiceName) || list[0] || null; // a natural-voice name just falls back to the best
   }
   // Split text into chunks of whole sentences, each at most ~180 characters.
   function speechChunks(text) {
@@ -987,10 +1010,130 @@
     return chunks.map((c) => c.trim()).filter(Boolean);
   }
 
+  // ---- Natural voices (Kokoro, generated by the server) ----
+  const NATURAL = "kokoro:";
+  const DEFAULT_NATURAL = "af_heart";
+  // What the server offers: { ready, voices: [{ id, name, desc }] }. Checked at
+  // start-up and every 10 seconds until the voice model has loaded.
+  let natural = { ready: false, voices: [] };
+  async function checkNaturalVoices() {
+    try { natural = await api.req("GET", "/api/tts/voices"); } catch { /* server too old or not running */ }
+    if (!natural.ready && natural.voices.length) setTimeout(checkNaturalVoices, 10000);
+    return natural;
+  }
+
+  // Which voice to use for these settings. Synchronous on purpose: speakText
+  // must start its audio requests before its first await, so lines asked for
+  // one after another are generated (and played) in that order.
+  function voiceEngine(cfg) {
+    const name = cfg.voiceName || "";
+    const wanted = name.startsWith(NATURAL) ? name.slice(NATURAL.length) : name === "" ? DEFAULT_NATURAL : null;
+    if (wanted && natural.ready && natural.voices.some((v) => v.id === wanted)) return { natural: wanted };
+    return { natural: null }; // a browser voice (the named one, or the best available)
+  }
+
+  // Audio plays through one shared AudioContext. Browsers only let it start
+  // after a click, so it's created/resumed on the first click anywhere.
+  // (audioCtx is shared with beep(), defined near the top.)
+  const getAudioCtx = () => (audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)());
+  document.addEventListener("pointerdown", () => { const c = getAudioCtx(); if (c.state === "suspended") c.resume(); }, true);
+
+  // Split text for the natural voice: whole sentences, long ones split at
+  // commas, and a short first piece so speaking starts quickly.
+  function naturalChunks(text) {
+    const sentences = (String(text).replace(/\s+/g, " ").trim().match(/[^.!?]+[.!?]*["')\]]*\s*/g) || [])
+      .flatMap((x) => (x.length <= 160 ? [x] : x.match(/[^,;:]+[,;:]?\s*/g) || [x]))
+      .map((x) => x.trim()).filter(Boolean);
+    const chunks = [];
+    for (const x of sentences) {
+      const last = chunks[chunks.length - 1];
+      if (chunks.length > 1 && (last + " " + x).length <= 160) chunks[chunks.length - 1] = last + " " + x;
+      else chunks.push(x);
+    }
+    return chunks;
+  }
+
+  // Generated audio, kept so a line asked for early (prefetched) plays at once.
+  const speechCache = new Map();
+  function fetchSpeech(chunk, voice, speed) {
+    const key = `${voice}|${speed}|${chunk}`;
+    if (speechCache.has(key)) return speechCache.get(key);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000); // don't wait forever (e.g. the model is still downloading)
+    const job = fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: chunk, voice, speed }), signal: ctrl.signal })
+      .then((r) => (r.ok ? r.arrayBuffer() : r.json().catch(() => ({})).then((d) => Promise.reject(new Error(d.error || `Voice request failed (${r.status})`)))))
+      .then((buf) => getAudioCtx().decodeAudioData(buf))
+      .finally(() => clearTimeout(timer));
+    job.catch(() => speechCache.delete(key));
+    speechCache.set(key, job);
+    if (speechCache.size > 80) speechCache.delete(speechCache.keys().next().value);
+    return job;
+  }
+  // Start generating a line now so it's ready when it's needed.
+  function prefetchSpeech(text, cfg) {
+    const { natural: voice } = voiceEngine(cfg);
+    if (!cfg.speak || !voice || !text) return;
+    naturalChunks(text).forEach((c) => fetchSpeech(c, voice, cfg.voiceRate || 1).catch(() => {}));
+  }
+
+  // The line currently being spoken by the natural voice, so it can be stopped.
+  let nowSpeaking = null;
+  function stopSpeaking() {
+    nowSpeaking?.stop();
+    if (canSpeak && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
+  }
+  // Play `text` with a natural voice, piece by piece (each piece is generated
+  // while the one before it plays). Resolves with the text that couldn't be
+  // spoken if something failed (so it can be read by a browser voice), or "".
+  async function speakNatural(text, voice, cfg) {
+    const chunks = naturalChunks(text);
+    const speed = cfg.voiceRate || 1;
+    const audio = chunks.map((c) => fetchSpeech(c, voice, speed)); // ask for every piece now, in order
+    audio.forEach((p) => p.catch(() => {}));
+    const ctx = getAudioCtx();
+    if (ctx.state !== "running") await Promise.race([ctx.resume(), sleepMs(600)]);
+    if (ctx.state !== "running") return text; // the browser won't play audio yet
+    const gain = ctx.createGain();
+    gain.gain.value = Math.min(1, Math.max(0, cfg.voiceVolume ?? 0.9));
+    gain.connect(ctx.destination);
+    let stopped = false, source = null, wake = null;
+    const me = { stop() { stopped = true; try { source?.stop(); } catch { /* already stopped */ } wake?.(); } };
+    nowSpeaking = me;
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        let buffer;
+        try { buffer = await audio[i]; } catch (e) { console.warn("Natural voice failed:", e.message); return stopped ? "" : chunks.slice(i).join(" "); }
+        if (stopped) return "";
+        await new Promise((resolve) => {
+          wake = resolve;
+          source = ctx.createBufferSource();
+          source.buffer = buffer;
+          source.connect(gain);
+          source.onended = resolve;
+          source.start();
+          setTimeout(resolve, buffer.duration * 1000 + 1500); // safety net if "ended" never fires
+        });
+        if (stopped) return "";
+      }
+      return "";
+    } finally {
+      if (nowSpeaking === me) nowSpeaking = null;
+      gain.disconnect();
+    }
+  }
+
   // Read text aloud. Resolves when the whole text has been spoken (or straight
-  // away if speaking is off) so the caller can await it.
+  // away if speaking is off) so the caller can await it. Uses the natural voice
+  // when it's selected and ready; otherwise (or if it fails) a browser voice.
   async function speakText(text, cfg) {
-    if (!cfg.speak || !canSpeak || !text) return;
+    if (!cfg.speak || !text) return;
+    stopSpeaking(); // never talk over ourselves
+    const { natural: naturalVoice } = voiceEngine(cfg);
+    if (naturalVoice) {
+      text = await speakNatural(text, naturalVoice, cfg);
+      if (!text) return;
+    }
+    if (!canSpeak) return;
     const voice = await chooseVoice(cfg);
     // Only cancel if something is still talking (e.g. after leaving a page).
     if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
@@ -1068,7 +1211,7 @@
   async function runStation(q, cfg, ctx, school) {
     const stage = document.getElementById("stage");
     let alive = true;
-    onTeardown(() => { alive = false; if (canSpeak) speechSynthesis.cancel(); });
+    onTeardown(() => { alive = false; stopSpeaking(); });
 
     let stream = null;
     if (cfg.recMode !== "off") {
@@ -1141,8 +1284,7 @@
 
     // ----- 1. The interviewer asks -----
     if (cfg.smallTalk) {
-      const iv = ctx.interview;
-      await interviewerSays(bubble, pick(!iv ? LEAD_INS.single : iv.index === 0 ? LEAD_INS.first : LEAD_INS.next), cfg);
+      await interviewerSays(bubble, ctx.leadIn || leadInFor(ctx), cfg);
       if (!alive) return null;
     }
     bubble(`<span class="typing"><i></i><i></i><i></i></span>`);
@@ -1171,6 +1313,7 @@
     let current = { kind: "main", text: q.text };
     const askedFollowUps = [];
     let timeUp = false, aiWarned = false;
+    let aiOffline = !navigator.onLine; // offline: go straight to prepared follow-ups
     for (;;) {
       $id("ringSlot").hidden = false;
       setPhase(current.kind === "main" ? "Your answer" : `Follow-up ${askedFollowUps.length}`, "Remaining");
@@ -1180,6 +1323,7 @@
         ${cfg.transcript ? `<div><div class="phase-label" style="margin-bottom:.4rem">Live transcript</div><div class="card transcript-live" id="live"><span class="muted">Start speaking…</span></div></div>` : `<p class="small muted" style="margin:0">Speak your answer out loud. You can type or paste a transcript afterwards for feedback.</p>`}
         <button class="btn primary big" id="done">I'm finished answering</button>`;
       beep(880);
+      if (current.kind === "main") ["That's time. Thank you.", "Thank you, that's all for this question."].forEach((line) => prefetchSpeech(line, cfg));
       recordOn();
       const tr = cfg.transcript ? startTranscriber((fin, interim) => {
         const live = $id("live"); if (!live) return;
@@ -1207,6 +1351,7 @@
       $id("work").innerHTML = "";
       let followUp = null, reaction = null;
       try {
+        if (aiOffline || !navigator.onLine) throw Object.assign(new Error("offline"), { data: { offline: true } });
         const r = await api.req("POST", "/api/followup", {
           qid: q.id, question: q.text, type: q.type, schoolId: school?.id || null, allowFollowUp: true,
           exchanges: session.exchanges, remainingSeconds: cfg.timers ? Math.round(stationClock.remaining()) : null,
@@ -1214,7 +1359,11 @@
         followUp = r.followUp || null;
         reaction = r.reaction || null;
       } catch (e) {
-        if (!aiWarned) { aiWarned = true; toast("The AI interviewer isn't available right now, so using prepared follow-ups instead."); }
+        if (e.data?.offline) aiOffline = true; // don't keep trying for the rest of this question
+        if (!aiWarned) {
+          aiWarned = true;
+          toast(aiOffline ? "You're offline, so the interviewer is using prepared follow-ups." : "The AI interviewer isn't available right now, so using prepared follow-ups instead.");
+        }
       }
       // No AI follow-up: use the next prepared follow-up that hasn't been asked.
       if (!followUp) {
@@ -1226,7 +1375,9 @@
       // The interviewer only reacts when it's leading into a follow-up.
       if (cfg.smallTalk && reaction) {
         session.exchanges[session.exchanges.length - 1].reaction = reaction;
-        await interviewerSays(bubble, reaction, cfg);
+        const saying = interviewerSays(bubble, reaction, cfg);
+        prefetchSpeech(followUp, cfg); // generated while the reaction plays
+        await saying;
         if (!alive) return null;
       }
       askedFollowUps.push(followUp);
@@ -1278,7 +1429,7 @@
   async function withRetry(fn, attempts = 3) {
     for (let i = 1; ; i++) {
       try { return await fn(); } catch (e) {
-        const temporary = e.status === 0 || e.status >= 500;
+        const temporary = (e.status === 0 || e.status >= 500) && !e.data?.queued;
         if (!temporary || i >= attempts) throw e;
         await sleepMs(800 * i);
       }
@@ -1290,7 +1441,8 @@
 
   // Runs the steps, calling report(step, state, detail) as it goes.
   // state: "active" | "done" | "warn" | "skip" | "fail".
-  // Resolves with { session, blob, feedback?, saveError?, transcribeFailed?, feedbackError? }.
+  // Resolves with { session, blob, feedback?, feedbackQueued?, saveError?, transcribeFailed?, feedbackError? }.
+  // feedbackQueued = offline: the server will write the feedback once you're back online.
   // `opts.upload` = true when the recording is a clip the user picked.
   async function processAnswer(session, blob, report, opts = {}) {
     const result = { session, blob };
@@ -1345,8 +1497,15 @@
       result.feedback = await withRetry(() => api.feedback(session.id), 2);
       report("feedback", "done", `${result.feedback.overall_score}/5 · ${result.feedback.pass_likelihood ?? "–"}% likely to pass`);
     } catch (e) {
-      report("feedback", "fail", e.message);
-      result.feedbackError = e.message;
+      if (e.data?.queued) {
+        report("feedback", "warn", "You're offline. Your feedback is queued and will be written automatically once you're back online.");
+        result.feedbackQueued = true;
+        session.feedbackQueued = true;
+        watchQueue();
+      } else {
+        report("feedback", "fail", e.message);
+        result.feedbackError = e.message;
+      }
     }
     return result;
   }
@@ -1391,7 +1550,7 @@
       const r = await processAnswer(session, current, report, { upload: isUpload });
       if (!document.body.contains(box)) return; // user moved on; work is saved anyway
       const ok = !r.saveError && !r.transcribeFailed && !r.feedbackError;
-      if (ok && r.feedback) { await sleepMs(700); if (document.body.contains(box)) opts.onDone(r); return; }
+      if (ok && (r.feedback || r.feedbackQueued)) { await sleepMs(r.feedback ? 700 : 3000); if (document.body.contains(box)) opts.onDone(r); return; }
       // Something needs attention: offer the right fixes.
       const btn = (id, label, cls = "") => `<button class="btn ${cls}" id="${id}">${label}</button>`;
       actions.innerHTML = [
@@ -1608,7 +1767,8 @@
         feedbackList.unshift(f); shown = 0; drawAi();
       } catch (e) {
         if (!document.body.contains(aiBody)) return;
-        aiBody.innerHTML = `<div class="ai-error">${esc(e.message)}</div>` + (feedbackList[shown] ? feedbackHTML(feedbackList[shown], true) : "");
+        if (e.data?.queued) { session.feedbackQueued = true; watchQueue(); }
+        aiBody.innerHTML = `<div class="${e.data?.queued ? "tr-status warn" : "ai-error"}">${esc(e.message)}</div>` + (feedbackList[shown] ? feedbackHTML(feedbackList[shown], true) : "");
       } finally {
         aiBusy = false; aiBtn.disabled = false;
       }
@@ -1616,6 +1776,7 @@
     aiBtn.onclick = requestFeedback;
     aiVersion.onchange = () => { shown = +aiVersion.value; drawAi(); };
     drawAi();
+    if (session.feedbackQueued && !feedbackList.length) aiBody.innerHTML = `<div class="tr-status warn">You were offline when you finished this answer, so its feedback is queued. It will be written automatically once you're back online. Reopen this page to see it.</div>`;
 
     // ----- Transcribing the recording -----
     const trStatus = document.getElementById("trStatus");
@@ -1734,7 +1895,7 @@
     if (t !== routeToken) return;
     app.innerHTML = `
       <div class="section-head"><div><span class="eyebrow">Mock interview</span><h1>${school ? `Interview for ${esc(school.short)}` : "Mock interview"}</h1>
-        <p class="muted" style="margin:0;max-width:680px">Your interviewer asks each question aloud, gives you time to think, listens to your answer and may follow up on what you said. Stop whenever you like; your place is saved so you can pick up where you left off.</p></div></div>
+        <p class="muted" style="margin:0;max-width:680px">Your interviewer asks each question aloud, gives you time to think, listens to your answer and follows up on what you said. Stop whenever you like; your place is saved so you can pick up where you left off.</p></div></div>
       ${resumeBanner()}
       <div class="grid grid-2" style="margin-top:1rem;align-items:start">
         <div class="card stack">
@@ -1780,7 +1941,8 @@
   }
 
   // Show question number st.index. When it finishes, save progress and show the
-  // between-questions screen; Stop saves the place and returns to the setup page.
+  // between-questions screen (or, after the last question, the results page);
+  // Stop saves the place and returns to the setup page.
   async function runInterview(st) {
     cleanup();
     window.scrollTo(0, 0);
@@ -1802,11 +1964,15 @@
         onComplete: (session, blob) => {
           st.sessionIds.push(session.id);
           st.index++;
-          saveInterview(st);
+          const last = st.index >= st.qids.length;
+          // After the last answer the interview is over: forget the saved place
+          // right away (so it can't be resumed into a repeat of the last
+          // question) and go straight to the results once it's processed.
+          if (last) clearInterview(); else saveInterview(st);
           renderProcessing(session, blob, {
-            onDone: (r) => betweenQuestions(st, r.session, r.feedback),
-            doneLabel: st.index >= st.qids.length ? "Continue" : "Continue to the next question",
-            eyebrow: `Question ${st.index} of ${st.qids.length}`,
+            onDone: (r) => (last ? finishInterview(st) : betweenQuestions(st, r.session, r.feedback, r.feedbackQueued)),
+            doneLabel: last ? "See interview results" : "Continue to the next question",
+            eyebrow: `Question ${st.index} of ${st.qids.length}${last ? " · last question" : ""}`,
           });
         },
       },
@@ -1814,25 +1980,25 @@
   }
 
   // The short break screen between interview questions, showing the feedback
-  // that the processing screen just produced for the answer you gave.
-  function betweenQuestions(st, session, feedback) {
-    const last = st.index >= st.qids.length;
+  // that the processing screen just produced for the answer you gave. (After
+  // the last question, the results page opens instead.)
+  function betweenQuestions(st, session, feedback, queued) {
     const fu = session.exchanges.filter((x) => x.kind === "followup").length;
     app.innerHTML = `
       <div class="card stack" style="max-width:640px;margin:2rem auto;text-align:center">
         <span class="eyebrow">Question ${st.index} of ${st.qids.length} complete</span>
-        <h2>${last ? "That's the end of your interview." : "Nice work. Take a breath."}</h2>
+        <h2>Nice work. Take a breath.</h2>
         <p class="muted">You spoke for ${fmt(session.duration)}${fu ? ` and answered ${fu} follow-up${fu === 1 ? "" : "s"}` : ""}. Your answer is saved.</p>
-        <div id="ivFeedback" class="iv-feedback">${feedback ? compactFeedbackHTML(feedback, session.id) : `<p class="small muted" style="margin:0">No feedback for this answer yet. <a href="#/review/${session.id}">Open the review</a> to add a transcript and get feedback.</p>`}</div>
+        <div id="ivFeedback" class="iv-feedback">${feedback ? compactFeedbackHTML(feedback, session.id)
+          : queued ? `<p class="small muted" style="margin:0">You're offline, so feedback for this answer is queued. It will be written automatically once you're back online, and shows up in your results.</p>`
+          : `<p class="small muted" style="margin:0">No feedback for this answer yet. <a href="#/review/${session.id}">Open the review</a> to add a transcript and get feedback.</p>`}</div>
         <div class="row" style="justify-content:center">
-          ${last ? `<button class="btn primary big" id="ivFinish">See interview summary</button>`
-                 : `<button class="btn primary big" id="ivNext">Next question</button>
-                    <button class="btn" id="ivPause">Stop for now</button>`}
+          <button class="btn primary big" id="ivNext">Next question</button>
+          <button class="btn" id="ivPause">Stop for now</button>
           <a class="btn ghost" href="#/review/${session.id}">Review this answer</a>
         </div>
       </div>`;
-    document.getElementById("ivNext")?.addEventListener("click", () => runInterview(st));
-    document.getElementById("ivFinish")?.addEventListener("click", () => finishInterview(st));
+    document.getElementById("ivNext").addEventListener("click", () => runInterview(st));
     document.getElementById("ivPause")?.addEventListener("click", () => { location.hash = "#/interview"; route(); toast("Interview saved. Continue any time."); });
   }
 
@@ -1866,7 +2032,11 @@
     const ai = sessions.filter((s) => s.aiScore != null);
     app.innerHTML = `
       <div class="section-head"><div><a href="#/history" class="small">← Progress</a><span class="eyebrow" style="display:block;margin-top:.5rem">Interview results · ${fmtDate(sessions[0].date)}</span><h1>${school ? `${esc(school.short)} interview` : "Mock interview"}</h1>
-        <p class="muted" style="margin:0">${sessions.length} question${sessions.length === 1 ? "" : "s"} answered${ai.length ? ` · average AI score ${avg(ai.map((s) => s.aiScore)).toFixed(1)} / 5` : ""}.</p></div></div>
+        <p class="muted" style="margin:0">${sessions.length} question${sessions.length === 1 ? "" : "s"} answered${ai.length ? ` · average AI score ${avg(ai.map((s) => s.aiScore)).toFixed(1)} / 5` : ""}.</p></div>
+        <div class="row" style="gap:.5rem">
+          <a class="btn" href="/api/interviews/${encodeURIComponent(mockId)}/report.pdf" download>Download PDF</a>
+          <a class="btn ghost" href="/api/interviews/report.pdf" download title="Every mock interview you've done, in one PDF">All interviews (PDF)</a>
+        </div></div>
       <div class="card stack" id="assess">
         <div class="row spread"><h3 style="margin:0">Overall assessment</h3><button class="btn sm" id="reassess" hidden>Regenerate</button></div>
         <div id="assessBody"></div>
@@ -1874,9 +2044,9 @@
       <div class="card section">
         <h3>Your answers</h3>
         <div style="overflow-x:auto"><table><thead><tr><th>#</th><th>Question</th><th>Time</th><th>AI score</th><th>Pass</th></tr></thead><tbody>
-          ${sessions.map((s, i) => `<tr class="clickable" data-id="${s.id}"><td>${i + 1}</td><td>${esc(s.question)}</td><td>${fmt(s.duration)}</td><td>${s.aiScore ?? "…"}</td><td>${s.aiPass != null ? s.aiPass + "%" : "…"}</td></tr>`).join("")}
+          ${sessions.map((s, i) => `<tr class="clickable" data-id="${s.id}"><td>${i + 1}</td><td>${esc(s.question)}</td><td>${fmt(s.duration)}</td><td>${s.aiScore ?? (s.feedbackQueued ? `<span class="badge">Queued</span>` : "…")}</td><td>${s.aiPass != null ? s.aiPass + "%" : "…"}</td></tr>`).join("")}
         </tbody></table></div>
-        <p class="small muted" style="margin:.75rem 0 0">Feedback that's still being written appears when you open each answer.</p>
+        <p class="small muted" style="margin:.75rem 0 0">${sessions.some((s) => s.feedbackQueued) ? "Answers marked Queued get their feedback automatically once you're back online. This page updates by itself." : "Feedback that's still being written appears when you open each answer."}</p>
       </div>
       <div class="row" style="margin-top:1rem"><a class="btn primary" href="#/interview">Start another interview</a><a class="btn" href="#/history">View all progress</a></div>`;
     app.querySelectorAll("tr[data-id]").forEach((tr) => (tr.onclick = () => (location.hash = `#/review/${tr.dataset.id}`)));
@@ -1909,13 +2079,33 @@
         if (document.body.contains(body)) draw(a);
       } catch (e) {
         if (!document.body.contains(body)) return;
+        if (e.data?.queued) return waitForConnection();
         body.innerHTML = `<div class="ai-error">${esc(e.message)}</div>${fallback()}`;
         again.hidden = false; again.textContent = "Try again";
       }
     }
+    // Offline: the server writes queued feedback and the assessment once the
+    // connection is back. While anything for this interview is waiting, check
+    // every 15 seconds and redraw the page as soon as some of it is ready.
+    let pending = sessions.filter((s) => s.feedbackQueued).length, assessmentWaiting = false;
+    const ids = new Set(sessions.map((s) => s.id));
+    const poll = setInterval(async () => {
+      if (t !== routeToken) return clearInterval(poll);
+      if (!pending && !assessmentWaiting) return;
+      let q;
+      try { q = await api.req("GET", "/api/queue"); } catch { return; }
+      const nowPending = q.items.filter((i) => i.kind === "feedback" && ids.has(i.ref)).length;
+      const nowAssessment = q.items.some((i) => i.kind === "assessment" && i.ref === mockId);
+      if (nowPending < pending || (assessmentWaiting && !nowAssessment)) { clearInterval(poll); route(); }
+    }, 15000);
+    onTeardown(() => clearInterval(poll));
+    function waitForConnection() {
+      assessmentWaiting = true;
+      body.innerHTML = `<div class="tr-status warn">You're offline, so the overall assessment is queued. It will be written automatically once you're back online, and this page will update by itself.</div>${fallback()}`;
+    }
     again.onclick = generate;
     try { draw(await api.req("GET", `/api/interviews/${encodeURIComponent(mockId)}/assessment`)); }
-    catch { if (t === routeToken) generate(); }
+    catch (e) { if (t === routeToken) (e.data?.queued && !navigator.onLine ? waitForConnection() : generate()); }
   }
 
   // ---------- History / progress ----------
@@ -1925,7 +2115,7 @@
     const groups = new Map();
     for (const s of h) if (s.mockId) { if (!groups.has(s.mockId)) groups.set(s.mockId, []); groups.get(s.mockId).push(s); }
     if (!groups.size) return "";
-    return `<div class="card section"><h3>Mock interviews</h3><div class="q-list">
+    return `<div class="card section"><div class="row spread"><h3 style="margin:0">Mock interviews</h3><a class="btn sm" href="/api/interviews/report.pdf" download>Download all (PDF)</a></div><div class="q-list" style="margin-top:.75rem">
       ${[...groups].map(([id, ss]) => { const school = schoolById(ss[0].schoolId); const p = ss.map((s) => s.aiPass).filter((x) => x != null);
         return `<a class="interview-row" href="#/results/${encodeURIComponent(id)}"><span><b>${school ? esc(school.short) + " interview" : "General interview"}</b><span class="small muted"> · ${fmtDate(ss[ss.length - 1].date)} · ${ss.length} question${ss.length === 1 ? "" : "s"}</span></span>
           <span class="small">${p.length ? `~${Math.round(avg(p))}% pass · ` : ""}See results →</span></a>`; }).join("")}
@@ -2003,9 +2193,30 @@
     };
   }
 
+  // ---------- Offline queue ----------
+  // When feedback was queued while offline, check the server every 30 seconds
+  // and say so when it has been written. Runs only while something is waiting.
+  let queueTimer = null, queueCount = 0;
+  async function checkQueue() {
+    let q;
+    try { q = await api.req("GET", "/api/queue"); } catch { return; }
+    const n = q.items.filter((i) => i.kind === "feedback").length;
+    if (n < queueCount) toast(`You're back online: feedback for ${queueCount - n} answer${queueCount - n === 1 ? "" : "s"} is ready.`);
+    queueCount = n;
+    if (!q.items.length && queueTimer) { clearInterval(queueTimer); queueTimer = null; }
+  }
+  function watchQueue() {
+    queueCount = Math.max(queueCount, 1);
+    if (!queueTimer) queueTimer = setInterval(checkQueue, 30000);
+  }
+  window.addEventListener("online", () => setTimeout(checkQueue, 5000));
+
   // ---------- Start-up ----------
   // Draw the school chip, move any old browser-only history to the server, then
   // render the page for the current URL.
   updateSchoolChip();
+  checkNaturalVoices(); // find out whether the natural interviewer voice is ready
   migrateLocalHistory().finally(route);
+  // Anything still queued from an earlier offline session? Keep an eye on it.
+  api.req("GET", "/api/queue").then((q) => { queueCount = q.items.filter((i) => i.kind === "feedback").length; if (q.items.length) watchQueue(); }).catch(() => {});
 })();
